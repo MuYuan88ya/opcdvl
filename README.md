@@ -49,9 +49,9 @@
 
 数据准备和训练是解耦的。
 
-训练脚本不会负责生成 parquet，也不会隐式改写数据。它只消费已经准备好的 dataset root。当前推荐直接复用 sibling 仓库里的现成数据：
+训练脚本不会负责生成 parquet，也不会隐式改写数据。它只消费已经准备好的 dataset root。当前默认数据目录是：
 
-- `../opcdimage/data/muyuho/opcdmini`
+- `./data/muyuho/opcdmini`
 
 这个目录的最小结构应该是：
 
@@ -65,7 +65,15 @@ dataset_root/
     crop/
 ```
 
-如果你拿到的是 `opcdimage` 当前的发布目录，那么它通常还带着两个图像归档：
+如果你手头已经有 `opcdimage` 那份现成数据，可以先镜像到当前仓库：
+
+```bash
+python ./tools/opcdvl_dataset_tools.py mirror \
+  --source-dir ../opcdimage/data/muyuho/opcdmini \
+  --output-dir ./data/muyuho/opcdmini
+```
+
+如果你拿到的是只包含 parquet 和图像归档的发布目录，那么它通常还带着两个图像归档：
 
 - `original_images.tar.gz`
 - `crop_images.tar.gz`
@@ -74,7 +82,7 @@ dataset_root/
 
 ```bash
 python ./tools/opcdvl_dataset_tools.py materialize \
-  --data-dir ../opcdimage/data/muyuho/opcdmini
+  --data-dir ./data/muyuho/opcdmini
 ```
 
 `train.parquet` / `val.parquet` 当前推荐字段如下。
@@ -102,15 +110,16 @@ python ./tools/opcdvl_dataset_tools.py materialize \
 
 - parquet 里的图像路径推荐保持相对路径，例如 `images/original_images/...`
 - `RLHFDataset` 现在会自动按 parquet 所在 dataset root 解析这些相对路径
-- 这意味着当前仓库可以直接读取 `../opcdimage/data/.../prepared/*.parquet`，不需要先把图像路径改成绝对路径
+- 这意味着当前仓库可以直接读取 `./data/.../prepared/*.parquet`，不需要先把图像路径改成绝对路径
+- 数据 payload 默认不提交到 Git，`./data` 目录主要作为本地实验数据根目录使用
 
 ## 数据校验
 
 训练前建议先单独校验 prepared dataset：
 
 ```bash
-python ./tools/opcdvl_dataset_tools.py validate \
-  --data-dir ../opcdimage/data/muyuho/opcdmini \
+uv run --no-project --with pandas --with pyarrow python ./tools/opcdvl_dataset_tools.py validate \
+  --data-dir ./data/muyuho/opcdmini \
   --prompt-key problem \
   --image-key original_images \
   --crop-image-key crop_images \
@@ -133,7 +142,7 @@ python ./tools/opcdvl_dataset_tools.py validate \
 bash ./scripts/mm_consolidate.sh \
   --model Qwen/Qwen2.5-VL-3B-Instruct \
   --exp_name opcdvl-crop \
-  --data_dir ../opcdimage/data/muyuho/opcdmini
+  --data_dir ./data/muyuho/opcdmini
 ```
 
 这个脚本会做三件事：
@@ -150,8 +159,8 @@ bash ./scripts/mm_consolidate.sh \
 bash ./scripts/mm_consolidate.sh \
   --model Qwen/Qwen2.5-VL-3B-Instruct \
   --exp_name opcdvl-crop \
-  --train_files ../opcdimage/data/muyuho/opcdmini/prepared/train.parquet \
-  --val_files ../opcdimage/data/muyuho/opcdmini/prepared/val.parquet
+  --train_files ./data/muyuho/opcdmini/prepared/train.parquet \
+  --val_files ./data/muyuho/opcdmini/prepared/val.parquet
 ```
 
 跑 `system_prompt` 兼容模式：
@@ -160,7 +169,7 @@ bash ./scripts/mm_consolidate.sh \
 bash ./scripts/mm_consolidate.sh \
   --model Qwen/Qwen2.5-VL-3B-Instruct \
   --exp_name opcdvl-system \
-  --data_dir ../opcdimage/data/muyuho/opcdmini \
+  --data_dir ./data/muyuho/opcdmini \
   --privileged_mode system_prompt \
   --image_key original_images \
   --exp_path ./system_prompts/teacher.txt
@@ -169,7 +178,7 @@ bash ./scripts/mm_consolidate.sh \
 最常用参数：
 
 - `--data_dir`
-  dataset root。脚本默认优先寻找 `../opcdimage/data/muyuho/opcdmini`。
+  dataset root。脚本默认使用 `./data/muyuho/opcdmini`。
 - `--prompt_key`
   默认为 `problem`。
 - `--image_key`

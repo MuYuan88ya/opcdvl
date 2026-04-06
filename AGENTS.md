@@ -34,7 +34,7 @@
 
 当前推荐直接使用：
 
-- `../opcdimage/data/muyuho/opcdmini`
+- `./data/muyuho/opcdmini`
 
 训练脚本只消费 prepared dataset root，不负责生成 parquet。推荐数据结构：
 
@@ -57,7 +57,11 @@ dataset_root/
 
 那么先执行：
 
-- `python ./tools/opcdvl_dataset_tools.py materialize --data-dir ../opcdimage/data/muyuho/opcdmini`
+- `python ./tools/opcdvl_dataset_tools.py materialize --data-dir ./data/muyuho/opcdmini`
+
+如果手头已经有 sibling 仓库里的现成数据，可以先镜像到当前仓库：
+
+- `python ./tools/opcdvl_dataset_tools.py mirror --source-dir ../opcdimage/data/muyuho/opcdmini --output-dir ./data/muyuho/opcdmini`
 
 默认字段契约：
 
@@ -73,6 +77,7 @@ dataset_root/
 - 当前 `RLHFDataset` 会按 dataset root 自动解析这些相对路径
 - 训练前优先用 `./tools/opcdvl_dataset_tools.py validate` 校验数据，而不是把检查塞进 trainer 逻辑
 - 图像归档解压也属于独立的数据准备步骤，不要塞进训练主线
+- repo 里的 `./data` 是当前实验的本地数据根目录，不再默认依赖 `../opcdimage/data`
 
 ## 核心方法流程
 

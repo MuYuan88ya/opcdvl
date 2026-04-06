@@ -43,12 +43,12 @@ Examples:
   bash ./scripts/mm_consolidate.sh \
     --model Qwen/Qwen2.5-VL-3B-Instruct \
     --exp_name opcdvl-crop \
-    --data_dir ../opcdimage/data/muyuho/opcdmini
+    --data_dir ./data/muyuho/opcdmini
 
   bash ./scripts/mm_consolidate.sh \
     --model Qwen/Qwen2.5-VL-3B-Instruct \
     --exp_name opcdvl-system \
-    --data_dir ../opcdimage/data/muyuho/opcdmini \
+    --data_dir ./data/muyuho/opcdmini \
     --image_key original_images \
     --privileged_mode system_prompt \
     --exp_path ./system_prompts/teacher.txt
@@ -70,19 +70,7 @@ to_python_path() {
 
 default_data_dir() {
   local project_dir="$1"
-  local candidates=(
-    "${project_dir}/../opcdimage/data/muyuho/opcdmini"
-    "${project_dir}/data/muyuho/opcdmini"
-  )
-
-  for candidate in "${candidates[@]}"; do
-    if [[ -f "${candidate}/prepared/train.parquet" && -f "${candidate}/prepared/val.parquet" ]]; then
-      printf '%s\n' "${candidate}"
-      return 0
-    fi
-  done
-
-  printf '%s\n' "${candidates[0]}"
+  printf '%s\n' "${project_dir}/data/muyuho/opcdmini"
 }
 
 setup_runtime_env() {
@@ -239,8 +227,7 @@ validate_dataset() {
     return
   fi
 
-  local -a cmd=(
-    "${PYTHON_BIN}" "${PROJECT_DIR_PY}/tools/opcdvl_dataset_tools.py" validate
+  local -a tool_args=(
     --prompt-key "${PROMPT_KEY}"
     --image-key "${IMAGE_KEY}"
     --crop-image-key "${CROP_IMAGE_KEY}"
@@ -248,11 +235,22 @@ validate_dataset() {
   )
 
   if [[ -n "${TRAIN_FILES}" && -n "${VAL_FILES}" ]]; then
-    cmd+=(--train-file "${TRAIN_FILE}" --val-file "${VAL_FILE}")
+    tool_args+=(--train-file "${TRAIN_FILE}" --val-file "${VAL_FILE}")
   else
-    cmd+=(--data-dir "$(canonicalize_existing_file "${DATA_DIR}")")
+    tool_args+=(--data-dir "$(canonicalize_existing_file "${DATA_DIR}")")
   fi
 
+  local -a cmd=()
+  if "${PYTHON_BIN}" -c "import pandas, pyarrow" >/dev/null 2>&1; then
+    cmd=("${PYTHON_BIN}" "${PROJECT_DIR_PY}/tools/opcdvl_dataset_tools.py" validate)
+  elif command -v uv >/dev/null 2>&1; then
+    cmd=(uv run --no-project --with pandas --with pyarrow python "${PROJECT_DIR_PY}/tools/opcdvl_dataset_tools.py" validate)
+  else
+    echo "Dataset validation requires pandas and pyarrow, or uv to provide them on demand." >&2
+    exit 1
+  fi
+
+  cmd+=("${tool_args[@]}")
   "${cmd[@]}"
 }
 

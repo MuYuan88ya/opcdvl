@@ -3,11 +3,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import shutil
 import tarfile
 from pathlib import Path
 from typing import Any
-
-import pandas as pd
 
 
 def is_missing_value(value: Any) -> bool:
@@ -16,6 +15,8 @@ def is_missing_value(value: Any) -> bool:
     if isinstance(value, (list, dict, str, bytes, bytearray)):
         return False
     try:
+        import pandas as pd
+
         return bool(pd.isna(value))
     except Exception:
         return False
@@ -155,6 +156,8 @@ def validate_split(
 
 
 def run_validate(args: argparse.Namespace) -> None:
+    import pandas as pd
+
     if args.data_dir is not None:
         train_file, val_file = resolve_prepared_files(Path(args.data_dir).resolve())
     else:
@@ -270,6 +273,54 @@ def run_materialize(args: argparse.Namespace) -> None:
     )
 
 
+def copy_if_exists(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+def copy_tree_if_exists(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+
+
+def run_mirror(args: argparse.Namespace) -> None:
+    source_dir = Path(args.source_dir).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    if not source_dir.exists():
+        raise FileNotFoundError(f"Source dataset root not found: {source_dir}")
+
+    train_file, val_file = resolve_prepared_files(source_dir)
+    del train_file, val_file
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    copy_tree_if_exists(source_dir / "prepared", output_dir / "prepared")
+    copy_tree_if_exists(source_dir / "images", output_dir / "images")
+    copy_if_exists(source_dir / "README.md", output_dir / "README.md")
+    copy_if_exists(source_dir / "summary.json", output_dir / "summary.json")
+
+    if args.include_archives:
+        copy_if_exists(source_dir / "original_images.tar.gz", output_dir / "original_images.tar.gz")
+        copy_if_exists(source_dir / "crop_images.tar.gz", output_dir / "crop_images.tar.gz")
+
+    print(
+        json.dumps(
+            {
+                "source_dir": str(source_dir),
+                "output_dir": str(output_dir),
+                "prepared_present": (output_dir / "prepared").exists(),
+                "images_present": (output_dir / "images").exists(),
+                "archives_copied": bool(args.include_archives),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Dataset checks for OPCDVL prepared multimodal data.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -290,6 +341,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     materialize.add_argument("--data-dir", type=Path, required=True)
     materialize.set_defaults(func=run_materialize)
+
+    mirror = subparsers.add_parser(
+        "mirror",
+        help="Copy an existing local dataset root into opcdvl's data directory layout.",
+    )
+    mirror.add_argument("--source-dir", type=Path, required=True)
+    mirror.add_argument("--output-dir", type=Path, required=True)
+    mirror.add_argument("--include-archives", action="store_true")
+    mirror.set_defaults(func=run_mirror)
 
     return parser
 
