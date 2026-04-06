@@ -4,6 +4,9 @@ wandb/*
 __pycache__/
 *.py[cod]
 *$py.class
+**/__pycache__/
+**/.pytest_cache/
+**/.venv/
 
 # C extensions
 *.so

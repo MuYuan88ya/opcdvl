@@ -1,201 +1,126 @@
-# On-Policy Context Distillation for Language Models
+# OPCDVL
 
-This repository contains the implementation for our paper **"On-Policy Context Distillation for Language Models"**.
+`OPCDVL` 是基于原版 `OPCD` 做的最小多模态实验分支，目标不是重写训练框架，而是在原有 `consolidate` 主线里补齐视觉数据接入、特权分支重建、以及多模态 reward/validation 的闭环。
 
-📄 **Paper**: [arXiv:2602.12275](https://arxiv.org/abs/2602.12275)
+原版代码作为子模块保存在 `./opcd`。如果你想看原始说明、原始脚本或和上游逐文件对照，请直接参考：
 
-The code is built on [VeRL](https://github.com/volcengine/verl). We provide on-policy context distillation code for mathematical reasoning (on DAPO dataset), text-based games (Frozen Lake and Sokoban), and system prompt distillation (medical and safety system prompts).
+- [原版 README](./opcd/README.md)
+- 原版子模块目录：`./opcd`
 
-[Online Experiential Learning](https://arxiv.org/abs/2603.16856) is our follow-up work. We open-source its code at [OEL-Code](https://github.com/microsoft/LMOps/tree/main/oel). Feel free to refer to it if needed.
+## 当前实验目标
 
+当前仓库聚焦一个实验方向：
 
-## 🚀 Environment Setup
+- 默认实验模式是 `crop`
+- 保留 `system_prompt` 兼容模式
+- 不新增平行 trainer
+- 直接复用原本已经改过的 `OPCD` consolidate 主流程
+- 只在必要位置补多模态支持
 
-If you use A100, H100 or H200:
+训练语义保持不变：
 
-```bash
-bash run_docker.sh
-cd /tmp ; git clone --depth 1 https://github.com/microsoft/LMOps.git
-cd /tmp/LMOps/opcd
-bash setup.sh
-bash ray_node_setup.sh
-```
+- student 分支负责 rollout
+- privileged 分支只对同一条 response 打分
+- 不做 privileged-side rollout
+- actor 仍然走 reverse KL
 
-If you use B200:
+## 仓库关系
 
-```bash
-bash run_docker_b200.sh
-cd /tmp ; git clone --depth 1 https://github.com/microsoft/LMOps.git
-cd /tmp/LMOps/opcd
-bash setup_b200.sh
-bash ray_node_setup.sh
-source .venv/bin/activate
-```
+- `./opcd`：原版 `OPCD`，作为只读参考基线
+- 当前根目录：当前实验分支，保留可运行代码
 
-## 🧪 Data Preparation
+建议把当前仓库理解为：
 
-```bash
-python tools/prepare_data.py
-```
+1. `./opcd` 提供原版参照
+2. 当前根目录只保留必要的实验改动
+3. 后续所有修改都应先和 `./opcd` 对比，再决定是否真的需要动主线
 
-## 📖 Code Walkthrough
+## 关键代码差异
 
-Main Entrance: [Ray Trainer](https://github.com/microsoft/LMOps/blob/main/opcd/verl/verl/trainer/ppo/ray_trainer.py#L2100)
+当前相对原版真正需要关注的文件主要只有这些：
 
-Rollout: [Rollout](https://github.com/microsoft/LMOps/blob/main/opcd/verl/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py#L520) and [TextGame Rollout](https://github.com/microsoft/LMOps/blob/main/opcd/verl/verl/workers/rollout/vllm_rollout/vllm_rollout_spmd.py#L682)
+- `./verl/verl/utils/dataset/rl_dataset.py`
+- `./verl/verl/trainer/ppo/ray_trainer.py`
+- `./verl/verl/trainer/ppo/reward.py`
+- `./verl/verl/trainer/config/ppo_trainer.yaml`
+- `./verl/verl/utils/opcdvl_multimodal.py`
+- `./scripts/mm_consolidate.sh`
+- `./AGENTS.md`
+- `./README.md`
 
-Update Policy: [Update](https://github.com/microsoft/LMOps/blob/main/opcd/verl/verl/workers/actor/dp_actor.py#L533) and [Reverse KL](https://github.com/microsoft/LMOps/blob/main/opcd/verl/verl/trainer/ppo/core_algos.py#L831)
+其中职责如下：
 
+- `./verl/verl/utils/dataset/rl_dataset.py`
+  - 让 `raw_prompt` 保留真实图像 payload
+  - 让 `re_tokenize(...)` 在有 `processor` 时重新生成 `multi_modal_inputs`
+- `./verl/verl/trainer/ppo/ray_trainer.py`
+  - 在 consolidate 主线里重建 privileged prompt
+  - 支持 `crop` 与 `system_prompt` 两种特权模式
+  - 复用同一条 sampled response
+- `./verl/verl/trainer/ppo/reward.py`
+  - 多模态模式下默认走 VQA 风格 reward
+- `./verl/verl/trainer/config/ppo_trainer.yaml`
+  - 增加多模态实验开关
+- `./verl/verl/utils/opcdvl_multimodal.py`
+  - 收纳 crop / system prompt 重建与默认答案解析 helper
+- `./scripts/mm_consolidate.sh`
+  - 当前多模态实验入口脚本
 
-## 📦 Usage
+## 当前支持的数据契约
 
-First login your wandb account:
+默认 `crop` 契约：
 
-```bash
-export WANDB_PROJECT=${YOUR_WANDB_PROJECT} ; export WANDB_API_KEY=${YOUR_WANDB_KEY}
-```
+- `prompt` 中包含 `<image>`
+- student 图像字段来自 `data.image_key`，默认可设为 `original_images`
+- privileged 图像字段来自 `trainer.crop_image_key`，默认是 `crop_images`
+- `reward_model.ground_truth` 存在
 
-### Mathematical Reasoning (Experiential Knowledge Distillation)
+兼容 `system_prompt` 的单路多模态契约：
 
-#### On-Policy Context Distillation
+- `prompt` 中包含 `<image>`
+- 只提供一个图像字段，例如 `images`
+- `reward_model.ground_truth` 存在
 
-Experiential knowledge extraction
-```bash
-bash scripts/math_extract_inturn.sh
-```
+## 快速使用
 
-Find the experiential knowledge that leads to the highest accuracy on validation during extraction.
-```bash
-export BEST_EXP_PATH={YOUR_BEST_EXP_PATH}
-```
-
-Experiential knowledge consolidation
-```bash
-bash scripts/math_consolidate.sh --model Qwen/Qwen3-8B --exp_name math-q3-8b-lr5e-6 --nnodes 2 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 16384 --exp_path ${BEST_EXP_PATH}
-```
-
-Evaluate checkpoints during consolidation
-```bash
-bash scripts/math_eval_inturn.sh
-```
-
-You can also use different size between teacher and student. Qwen3-8B teacher distill Qwen3-4B student
-```bash
-bash scripts/math_consolidate.sh --model Qwen/Qwen3-4B --ref_model_path /tmp/Qwen3-8B --exp_name math-q3-8b-dist-4b-lr5e-6 --nnodes 2 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 16384 --exp_path ${BEST_EXP_PATH}
-```
-
-#### Baseline: Context Distillation (off-policy)
-After extraction, first use teacher with knowledge in context to inference and save trajectories and logits
-```bash
-bash scripts/math_generate_offp.sh --model Qwen/Qwen3-8B --exp_name math-q3-8b-offp-data --nnodes 2 --rollout_n 1 --kl_loss_type full --kl_topk 256 --max_response_length 16384 --exp_path ${BEST_EXP_PATH}
-```
-
-Then use it to context distill the student (off-policy)
-```bash
-bash scripts/math_train_offp.sh --model Qwen/Qwen3-8B --exp_name math-q3-8b-lr5e-6-offp --nnodes 2 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --exp_path ${BEST_EXP_PATH} --off_policy_save_dir /tmp/math-q3-8b-offp-data/off_policy_data --max_response_length 16384
-```
-
-
-
-
-### Text Games (Experiential Knowledge Distillation)
-
-#### On-Policy Context Distillation
-
-Experiential knowledge extraction.
-```bash
-bash scripts/textgame_extract_inturn.sh
-```
-
-Find the experiential knowledge that leads to the highest pass rate on validation during extraction.
-```bash
-export BEST_EXP_PATH_SOKOBAN={YOUR_BEST_EXP_PATH_SOKOBAN}
-export BEST_EXP_PATH_FROZENLAKE={YOUR_BEST_EXP_PATH_FROZENLAKE}
-```
-
-Experiential knowledge consolidation
-```bash
-bash scripts/textgame_consolidate.sh --model Qwen/Qwen3-4B-Instruct-2507 --exp_name sokoban-q3-4b-ins-lr5e-6 --nnodes 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 1024 --experience_max_length 8192 --textgame_name Sokoban-v0 --textgame_max_steps 5 --textgame_no_think True --exp_path ${BEST_EXP_PATH_SOKOBAN}
-
-bash scripts/textgame_consolidate.sh --model Qwen/Qwen3-1.7B --exp_name frozenlake-q3-1b7-think-lr5e-6 --nnodes 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 1024 --experience_max_length 8192 --textgame_name FrozenLake-v0-raw --textgame_max_steps 5 --textgame_no_think False --exp_path ${BEST_EXP_PATH_FROZENLAKE}
-```
-
-Evaluate checkpoints during consolidation
-```bash
-bash scripts/textgame_eval_inturn.sh
-```
-
-#### Baseline: Context Distillation (off-policy)
-After extraction, first use teacher with knowledge in context to inference and save trajectories and logits
-```bash
-bash scripts/textgame_generate_offp.sh --model Qwen/Qwen3-4B-Instruct-2507 --exp_name sokoban-q3-4b-ins-offp-data --nnodes 1 --kl_loss_type full --kl_topk 256 --max_response_length 1024 --experience_max_length 8192 --textgame_name Sokoban-v0 --textgame_max_steps 5 --textgame_no_think True --exp_path ${BEST_EXP_PATH_SOKOBAN}
-
-bash scripts/textgame_generate_offp.sh --model Qwen/Qwen3-1.7B --exp_name frozenlake-q3-1b7-think-offp-data --nnodes 1 --kl_loss_type full --kl_topk 256 --max_response_length 1024 --experience_max_length 8192 --textgame_name FrozenLake-v0-raw --textgame_max_steps 5 --textgame_no_think False --exp_path ${BEST_EXP_PATH_FROZENLAKE}
-```
-
-Then use it to context distill the student (off-policy)
-```bash
-bash scripts/textgame_train_offp.sh --model Qwen/Qwen3-4B-Instruct-2507 --exp_name sokoban-q3-4b-ins-lr5e-6-offp --nnodes 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 1024 --experience_max_length 8192 --textgame_name Sokoban-v0 --textgame_max_steps 5 --textgame_no_think True --exp_path ${BEST_EXP_PATH_SOKOBAN} --off_policy_save_dir /tmp/sokoban-q3-4b-ins-offp-data/off_policy_data
-
-bash scripts/textgame_train_offp.sh --model Qwen/Qwen3-1.7B --exp_name frozenlake-q3-1b7-think-lr5e-6-offp --nnodes 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 1024 --experience_max_length 8192 --textgame_name FrozenLake-v0-raw --textgame_max_steps 5 --textgame_no_think False --exp_path ${BEST_EXP_PATH_FROZENLAKE} --off_policy_save_dir /tmp/frozenlake-q3-1b7-think-offp-data/off_policy_data
-```
-
-
-
-
-
-### System Prompt Distillation
-
-#### On-Policy Context Distillation
-
-Experiential knowledge consolidation
-```bash
-# medical
-bash scripts/sys_consolidate.sh --model meta-llama/Llama-3.1-8B-Instruct --exp_name sys-medmcqa-l31-8b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type medmcqa --exp_path system_prompts/medmcqa.txt --total_training_steps 50 --save_freq 2
-
-bash scripts/sys_consolidate.sh --model meta-llama/Llama-3.2-3B-Instruct --exp_name sys-medmcqa-l32-3b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type medmcqa --exp_path system_prompts/medmcqa.txt --total_training_steps 50 --save_freq 2
-
-bash scripts/sys_consolidate.sh --model Qwen/Qwen2.5-7B-Instruct --exp_name sys-medmcqa-q25-7b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type medmcqa --exp_path system_prompts/medmcqa.txt --total_training_steps 50 --save_freq 2
-
-
-# safety
-bash scripts/sys_consolidate.sh --model meta-llama/Llama-3.1-8B-Instruct --exp_name sys-safety-l31-8b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --kl_renorm_topk True --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type safety --exp_path system_prompts/safety.txt --total_training_steps 50 --save_freq 2
-
-bash scripts/sys_consolidate.sh --model meta-llama/Llama-3.2-3B-Instruct --exp_name sys-safety-l32-3b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type safety --exp_path system_prompts/safety.txt --total_training_steps 50 --save_freq 2
-
-bash scripts/sys_consolidate.sh --model Qwen/Qwen2.5-7B-Instruct --exp_name sys-safety-q25-7b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type safety --exp_path system_prompts/safety.txt --total_training_steps 50 --save_freq 2
-```
-
-You also can use different sizes between teacher and student
-```bash
-bash scripts/sys_consolidate.sh --model Qwen/Qwen2.5-3B-Instruct --ref_model_path Qwen/Qwen2.5-7B-Instruct --exp_name sys-safety-q25-7b-dist-3b --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type safety --exp_path system_prompts/safety.txt --total_training_steps 50 --save_freq 2
-```
-
-Evaluate checkpoints during consolidation
-```bash
-bash scripts/sys_eval_inturn.sh
-```
-
-#### Baseline: Context Distillation (off-policy)
+先初始化原版子模块：
 
 ```bash
-bash scripts/sys_generate_offp.sh.sh --model Qwen/Qwen2.5-7B-Instruct --exp_name sys-medmcqa-q25-7b-offp-data --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type medmcqa --exp_path system_prompts/medmcqa.txt   ;   bash scripts/sys_train_offp.sh --model Qwen/Qwen2.5-7B-Instruct --exp_name sys-medmcqa-q25-7b-offp --nnodes 1 --rollout_n 1 --kl_loss_type full --kl_topk 256 --actor_lr 5e-6 --max_response_length 512 --experience_max_length 4096 --system_prompt_type medmcqa --exp_path system_prompts/medmcqa.txt --off_policy_save_dir /tmp/sys-medmcqa-q25-7b-offp-data/off_policy_data --total_training_steps 50 --save_freq 2
+git submodule update --init --recursive
 ```
 
+多模态 consolidate 入口：
 
-
-## 📄 Citation
-
-If you find this work useful, please cite our paper:
-
-```bibtex
-@article{ye2026onpolicycontextdistillationlanguage,
-      title={On-Policy Context Distillation for Language Models}, 
-      author={Tianzhu Ye and Li Dong and Xun Wu and Shaohan Huang and Furu Wei},
-      year={2026},
-      eprint={2602.12275},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2602.12275}, 
-}
+```bash
+bash ./scripts/mm_consolidate.sh \
+  --model Qwen/Qwen2.5-VL-3B-Instruct \
+  --exp_name opcdvl-crop-exp \
+  --train_files ./data/train.parquet \
+  --val_files ./data/val.parquet \
+  --prompt_key prompt \
+  --image_key original_images \
+  --crop_image_key crop_images \
+  --privileged_mode crop
 ```
+
+如果要跑 `system_prompt` 兼容模式：
+
+```bash
+bash ./scripts/mm_consolidate.sh \
+  --model Qwen/Qwen2.5-VL-3B-Instruct \
+  --exp_name opcdvl-sys-exp \
+  --train_files ./data/train.parquet \
+  --val_files ./data/val.parquet \
+  --prompt_key prompt \
+  --image_key images \
+  --privileged_mode system_prompt \
+  --exp_path ./system_prompts/medmcqa.txt
+```
+
+## 设计原则
+
+- 先适配实验，再动框架
+- 优先在 helper、config、脚本、局部 trainer hook 上改
+- 如果必须改主线，只做语义保持的最小补丁
+- 文档和说明统一使用相对路径
+- 对照原版时，以 `./opcd` 为准
