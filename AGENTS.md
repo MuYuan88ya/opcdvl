@@ -48,20 +48,16 @@ dataset_root/
     crop/
 ```
 
-如果数据目录里只有：
+数据准备只保留一条路径：
 
-- `prepared/train.parquet`
-- `prepared/val.parquet`
-- `original_images.tar.gz`
-- `crop_images.tar.gz`
+- `uv run --no-project --with huggingface_hub python ./tools/opcdvl_dataset_tools.py download --output-dir ./data/muyuho/opcdmini --repo-id muyuho/opcdmini`
 
-那么先执行：
+这个命令负责：
 
-- `python ./tools/opcdvl_dataset_tools.py materialize --data-dir ./data/muyuho/opcdmini`
-
-如果手头已经有 sibling 仓库里的现成数据，可以先镜像到当前仓库：
-
-- `python ./tools/opcdvl_dataset_tools.py mirror --source-dir ../opcdimage/data/muyuho/opcdmini --output-dir ./data/muyuho/opcdmini`
+- 从 Hugging Face 下载 prepared parquet
+- 下载图像压缩包
+- 自动解压到 `./data/muyuho/opcdmini/images`
+- 解压后删除压缩包
 
 默认字段契约：
 
@@ -76,7 +72,7 @@ dataset_root/
 - parquet 里图像路径优先保持相对路径
 - 当前 `RLHFDataset` 会按 dataset root 自动解析这些相对路径
 - 训练前优先用 `./tools/opcdvl_dataset_tools.py validate` 校验数据，而不是把检查塞进 trainer 逻辑
-- 图像归档解压也属于独立的数据准备步骤，不要塞进训练主线
+- 数据下载和解压属于独立的数据准备步骤，不要塞进训练主线
 - repo 里的 `./data` 是当前实验的本地数据根目录，不再默认依赖 `../opcdimage/data`
 
 ## 核心方法流程

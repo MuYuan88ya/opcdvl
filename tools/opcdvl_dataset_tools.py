@@ -8,6 +8,9 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+HF_DATASET_REPO_ID = "muyuho/opcdmini"
+HF_ARCHIVE_FILENAMES = ("original_images.tar.gz", "crop_images.tar.gz")
+
 
 def is_missing_value(value: Any) -> bool:
     if value is None:
@@ -74,7 +77,7 @@ def resolve_prepared_files(data_dir: Path) -> tuple[Path, Path]:
     return train_file, val_file
 
 
-def ensure_materialized_images(dataset_root: Path) -> None:
+def ensure_downloaded_images(dataset_root: Path) -> None:
     image_root = dataset_root / "images"
     if (image_root / "original_images").exists() and (image_root / "crop").exists():
         return
@@ -83,9 +86,123 @@ def ensure_materialized_images(dataset_root: Path) -> None:
     crop_archive = dataset_root / "crop_images.tar.gz"
     if original_archive.exists() or crop_archive.exists():
         raise FileNotFoundError(
-            "Dataset images have not been materialized yet. Run "
-            "`python ./tools/opcdvl_dataset_tools.py materialize --data-dir <dataset_root>` first."
+            "Dataset images have not been extracted yet. Run "
+            "`python ./tools/opcdvl_dataset_tools.py download --output-dir <dataset_root>` first."
         )
+    raise FileNotFoundError(
+        f"Missing extracted dataset images under {image_root}. Run "
+        "`python ./tools/opcdvl_dataset_tools.py download --output-dir <dataset_root>` first."
+    )
+
+
+def cleanup_archives(data_dir: Path) -> None:
+    for archive_name in HF_ARCHIVE_FILENAMES:
+        for candidate in (data_dir / archive_name, data_dir / "archives" / archive_name):
+            if candidate.exists():
+                candidate.unlink()
+
+
+def find_archive_path(data_dir: Path, archive_name: str) -> Path | None:
+    candidates = (data_dir / archive_name, data_dir / "archives" / archive_name)
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def is_ready_download_dir(data_dir: Path) -> bool:
+    train_file, val_file = data_dir / "prepared" / "train.parquet", data_dir / "prepared" / "val.parquet"
+    image_root = data_dir / "images"
+    return (
+        train_file.exists()
+        and val_file.exists()
+        and (image_root / "original_images").exists()
+        and (image_root / "crop").exists()
+    )
+
+
+def prepare_download_dir(output_dir: Path, force_download: bool) -> None:
+    if not force_download:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        return
+
+    if output_dir.exists():
+        for child in output_dir.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def run_download(args: argparse.Namespace) -> None:
+    output_dir = Path(args.output_dir).resolve()
+    prepare_download_dir(output_dir, force_download=args.force_download)
+
+    if is_ready_download_dir(output_dir) and not args.force_download:
+        cleanup_archives(output_dir)
+        print(
+            json.dumps(
+                {
+                    "repo_id": args.repo_id,
+                    "output_dir": str(output_dir),
+                    "status": "already_ready",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id=args.repo_id,
+        repo_type="dataset",
+        local_dir=str(output_dir),
+        force_download=args.force_download,
+        allow_patterns=[
+            "README.md",
+            "summary.json",
+            "prepared/*",
+            "archives/*",
+            *HF_ARCHIVE_FILENAMES,
+        ],
+    )
+
+    resolve_prepared_files(output_dir)
+
+    for archive_name in HF_ARCHIVE_FILENAMES:
+        archive_path = find_archive_path(output_dir, archive_name)
+        if archive_path is None:
+            raise FileNotFoundError(f"Missing expected archive after download: {archive_name}")
+        with tarfile.open(archive_path, "r:gz") as handle:
+            try:
+                handle.extractall(output_dir, filter="data")
+            except TypeError:
+                handle.extractall(output_dir)
+
+    image_root = output_dir / "images"
+    if not (image_root / "original_images").exists() or not (image_root / "crop").exists():
+        raise FileNotFoundError("Download finished, but extracted images directories were not created.")
+
+    cleanup_archives(output_dir)
+
+    print(
+        json.dumps(
+            {
+                "repo_id": args.repo_id,
+                "output_dir": str(output_dir),
+                "train_file": str(output_dir / "prepared" / "train.parquet"),
+                "val_file": str(output_dir / "prepared" / "val.parquet"),
+                "original_images": str(image_root / "original_images"),
+                "crop_images": str(image_root / "crop"),
+                "archives_removed": True,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 def resolve_dataset_path(dataset_root: Path, path_str: str) -> Path:
@@ -168,8 +285,8 @@ def run_validate(args: argparse.Namespace) -> None:
 
     train_root = infer_dataset_root(train_file)
     val_root = infer_dataset_root(val_file)
-    ensure_materialized_images(train_root)
-    ensure_materialized_images(val_root)
+    ensure_downloaded_images(train_root)
+    ensure_downloaded_images(val_root)
 
     train_frame = pd.read_parquet(train_file)
     val_frame = pd.read_parquet(val_file)
@@ -221,109 +338,18 @@ def run_validate(args: argparse.Namespace) -> None:
     )
 
 
-def run_materialize(args: argparse.Namespace) -> None:
-    data_dir = Path(args.data_dir).resolve()
-    if not data_dir.exists():
-        raise FileNotFoundError(f"Dataset root not found: {data_dir}")
-
-    image_root = data_dir / "images"
-    if (image_root / "original_images").exists() and (image_root / "crop").exists():
-        print(
-            json.dumps(
-                {
-                    "data_dir": str(data_dir),
-                    "original_images": str(image_root / "original_images"),
-                    "crop_images": str(image_root / "crop"),
-                    "status": "already_materialized",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-
-    archives = [
-        data_dir / "original_images.tar.gz",
-        data_dir / "crop_images.tar.gz",
-    ]
-    missing_archives = [str(path) for path in archives if not path.exists()]
-    if missing_archives:
-        raise FileNotFoundError(f"Missing required archives: {missing_archives}")
-
-    for archive_path in archives:
-        with tarfile.open(archive_path, "r:gz") as handle:
-            try:
-                handle.extractall(data_dir, filter="data")
-            except TypeError:
-                handle.extractall(data_dir)
-
-    if not (image_root / "original_images").exists() or not (image_root / "crop").exists():
-        raise FileNotFoundError("Archive extraction finished, but the expected images directories were not created.")
-
-    print(
-        json.dumps(
-            {
-                "data_dir": str(data_dir),
-                "original_images": str(image_root / "original_images"),
-                "crop_images": str(image_root / "crop"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-
-
-def copy_if_exists(src: Path, dst: Path) -> None:
-    if not src.exists():
-        return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-
-
-def copy_tree_if_exists(src: Path, dst: Path) -> None:
-    if not src.exists():
-        return
-    shutil.copytree(src, dst, dirs_exist_ok=True)
-
-
-def run_mirror(args: argparse.Namespace) -> None:
-    source_dir = Path(args.source_dir).resolve()
-    output_dir = Path(args.output_dir).resolve()
-    if not source_dir.exists():
-        raise FileNotFoundError(f"Source dataset root not found: {source_dir}")
-
-    train_file, val_file = resolve_prepared_files(source_dir)
-    del train_file, val_file
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    copy_tree_if_exists(source_dir / "prepared", output_dir / "prepared")
-    copy_tree_if_exists(source_dir / "images", output_dir / "images")
-    copy_if_exists(source_dir / "README.md", output_dir / "README.md")
-    copy_if_exists(source_dir / "summary.json", output_dir / "summary.json")
-
-    if args.include_archives:
-        copy_if_exists(source_dir / "original_images.tar.gz", output_dir / "original_images.tar.gz")
-        copy_if_exists(source_dir / "crop_images.tar.gz", output_dir / "crop_images.tar.gz")
-
-    print(
-        json.dumps(
-            {
-                "source_dir": str(source_dir),
-                "output_dir": str(output_dir),
-                "prepared_present": (output_dir / "prepared").exists(),
-                "images_present": (output_dir / "images").exists(),
-                "archives_copied": bool(args.include_archives),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Dataset checks for OPCDVL prepared multimodal data.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    download = subparsers.add_parser(
+        "download",
+        help="Download the HF dataset, extract images, and remove downloaded archives.",
+    )
+    download.add_argument("--output-dir", type=Path, default=Path("data") / "muyuho" / "opcdmini")
+    download.add_argument("--repo-id", type=str, default=HF_DATASET_REPO_ID)
+    download.add_argument("--force-download", action="store_true")
+    download.set_defaults(func=run_download)
 
     validate = subparsers.add_parser("validate", help="Validate prepared train/val parquet files.")
     validate.add_argument("--data-dir", type=Path, default=None)
@@ -334,22 +360,6 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--crop-image-key", type=str, default="crop_images")
     validate.add_argument("--privileged-mode", choices=["crop", "system_prompt"], default="crop")
     validate.set_defaults(func=run_validate)
-
-    materialize = subparsers.add_parser(
-        "materialize",
-        help="Unpack image archives into images/ so prepared parquet can be consumed directly.",
-    )
-    materialize.add_argument("--data-dir", type=Path, required=True)
-    materialize.set_defaults(func=run_materialize)
-
-    mirror = subparsers.add_parser(
-        "mirror",
-        help="Copy an existing local dataset root into opcdvl's data directory layout.",
-    )
-    mirror.add_argument("--source-dir", type=Path, required=True)
-    mirror.add_argument("--output-dir", type=Path, required=True)
-    mirror.add_argument("--include-archives", action="store_true")
-    mirror.set_defaults(func=run_mirror)
 
     return parser
 

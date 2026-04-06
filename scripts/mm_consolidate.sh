@@ -195,6 +195,8 @@ finalize_config() {
     echo "Prepared dataset not found. Expected:" >&2
     echo "  ${TRAIN_FILE}" >&2
     echo "  ${VAL_FILE}" >&2
+    echo "Download the dataset first with:" >&2
+    echo "  uv run --no-project --with huggingface_hub python ./tools/opcdvl_dataset_tools.py download --output-dir ./data/muyuho/opcdmini --repo-id muyuho/opcdmini" >&2
     exit 1
   fi
 

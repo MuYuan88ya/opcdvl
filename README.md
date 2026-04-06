@@ -65,25 +65,19 @@ dataset_root/
     crop/
 ```
 
-如果你手头已经有 `opcdimage` 那份现成数据，可以先镜像到当前仓库：
+当前推荐的数据准备方式只有一条：直接从 Hugging Face 下载 `muyuho/opcdmini` 到当前仓库的数据目录。
 
 ```bash
-python ./tools/opcdvl_dataset_tools.py mirror \
-  --source-dir ../opcdimage/data/muyuho/opcdmini \
-  --output-dir ./data/muyuho/opcdmini
+uv run --no-project --with huggingface_hub python ./tools/opcdvl_dataset_tools.py download \
+  --output-dir ./data/muyuho/opcdmini \
+  --repo-id muyuho/opcdmini
 ```
 
-如果你拿到的是只包含 parquet 和图像归档的发布目录，那么它通常还带着两个图像归档：
+这个命令会自动完成三件事：
 
-- `original_images.tar.gz`
-- `crop_images.tar.gz`
-
-这时先单独 materialize 图像，再训练：
-
-```bash
-python ./tools/opcdvl_dataset_tools.py materialize \
-  --data-dir ./data/muyuho/opcdmini
-```
+- 下载 `prepared/*.parquet`
+- 下载并解压 `original_images.tar.gz` / `crop_images.tar.gz`
+- 解压完成后删除压缩包
 
 `train.parquet` / `val.parquet` 当前推荐字段如下。
 
@@ -112,6 +106,7 @@ python ./tools/opcdvl_dataset_tools.py materialize \
 - `RLHFDataset` 现在会自动按 parquet 所在 dataset root 解析这些相对路径
 - 这意味着当前仓库可以直接读取 `./data/.../prepared/*.parquet`，不需要先把图像路径改成绝对路径
 - 数据 payload 默认不提交到 Git，`./data` 目录主要作为本地实验数据根目录使用
+- 本仓库不再提供“从其他本地目录复制数据”的入口，只保留 Hugging Face 下载路径
 
 ## 数据校验
 
@@ -151,7 +146,7 @@ bash ./scripts/mm_consolidate.sh \
 2. 在训练前调用 `./tools/opcdvl_dataset_tools.py validate`
 3. 启动 `python -m verl.trainer.main_ppo`
 
-它不会自动解压 `tar.gz` 图像归档。图像 materialize 仍然是单独的数据准备步骤。
+它不会自动下载数据。数据下载、解压和压缩包清理由 `./tools/opcdvl_dataset_tools.py download` 单独负责。
 
 如果你已经有明确的 parquet 文件，也可以绕过 `data_dir`，直接传：
 
