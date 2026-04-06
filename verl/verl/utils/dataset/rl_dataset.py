@@ -19,7 +19,8 @@ import logging
 import os
 import re
 from collections import defaultdict
-from typing import List, Optional, Union
+from pathlib import Path
+from typing import Any, List, Optional, Union
 
 import datasets
 import numpy as np
@@ -118,6 +119,7 @@ class RLHFDataset(Dataset):
         self.need_tools_kwargs = config.get("need_tools_kwargs", False)
         self.filter_prompts = config.get("filter_prompts", True)
         self.serialize_dataset = False
+        self.dataset_roots = self._infer_dataset_roots(self.original_data_files)
         self.processor_type = self.processor.image_processor.__class__.__name__ if self.processor is not None else None
         if self.processor_type == "MiniCPMVImageProcessor":
             from verl.utils.dataset.vision_utils import init_minicpmo_config
@@ -164,10 +166,19 @@ class RLHFDataset(Dataset):
                 from verl.utils.dataset.vision_utils import process_image, process_video
 
                 def doc2len(doc) -> int:
-                    messages = self._build_messages(doc)
+                    resolved_doc = self._resolve_example_multimodal_paths(doc)
+                    messages = self._build_messages(resolved_doc)
                     raw_prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-                    images = [process_image(image) for image in doc[image_key]] if image_key in doc and doc[image_key] else None
-                    videos = [process_video(video) for video in doc[video_key]] if video_key in doc and doc[video_key] else None
+                    images = (
+                        [process_image(image) for image in resolved_doc[image_key]]
+                        if image_key in resolved_doc and resolved_doc[image_key]
+                        else None
+                    )
+                    videos = (
+                        [process_video(video) for video in resolved_doc[video_key]]
+                        if video_key in resolved_doc and resolved_doc[video_key]
+                        else None
+                    )
 
                     return len(processor(text=[raw_prompt], images=images, videos=videos)["input_ids"][0])
 
@@ -201,6 +212,79 @@ class RLHFDataset(Dataset):
 
     def __len__(self):
         return len(self.dataframe)
+
+    @staticmethod
+    def _infer_dataset_root(data_file: str) -> Optional[Path]:
+        if not isinstance(data_file, str):
+            return None
+
+        path = Path(os.path.expanduser(data_file))
+        if not path.exists():
+            return None
+
+        resolved = path.resolve()
+        parent = resolved.parent
+        if parent.name == "prepared":
+            return parent.parent
+        return parent
+
+    def _infer_dataset_roots(self, data_files: list[str]) -> list[Path]:
+        roots: list[Path] = []
+        for data_file in data_files:
+            root = self._infer_dataset_root(str(data_file))
+            if root is None or root in roots:
+                continue
+            roots.append(root)
+        return roots
+
+    @staticmethod
+    def _is_remote_path(path_str: str) -> bool:
+        return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", path_str))
+
+    def _resolve_dataset_path(self, path_str: str) -> str:
+        if not isinstance(path_str, str) or not path_str or self._is_remote_path(path_str):
+            return path_str
+
+        path = Path(os.path.expanduser(path_str))
+        if path.is_absolute():
+            return str(path)
+
+        fallback_path: Optional[Path] = None
+        for dataset_root in self.dataset_roots:
+            candidate = (dataset_root / path).resolve()
+            if fallback_path is None:
+                fallback_path = candidate
+            if candidate.exists():
+                return str(candidate)
+
+        if fallback_path is not None:
+            return str(fallback_path)
+        return path_str
+
+    def _resolve_multimodal_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._resolve_dataset_path(value)
+        if isinstance(value, list):
+            return [self._resolve_multimodal_value(item) for item in value]
+        if isinstance(value, dict):
+            resolved = copy.deepcopy(value)
+            for key in ("path", "image", "video", "original_image", "crop_image"):
+                if key in resolved and isinstance(resolved[key], str):
+                    resolved[key] = self._resolve_dataset_path(resolved[key])
+            return resolved
+        return value
+
+    def _resolve_example_multimodal_paths(self, example: dict) -> dict:
+        resolved = copy.deepcopy(example)
+        for key, value in list(resolved.items()):
+            should_resolve = (
+                key in {self.image_key, self.video_key, "extra_info"}
+                or key.endswith("_images")
+                or key.endswith("_videos")
+            )
+            if should_resolve:
+                resolved[key] = self._resolve_multimodal_value(value)
+        return resolved
 
     def _build_messages(self, example: dict):
         prompt = copy.deepcopy(example[self.prompt_key])
@@ -401,7 +485,7 @@ class RLHFDataset(Dataset):
         """
         Note that we also return the raw_input_ids so that it can be combined with other chat template
         """
-        row_dict: dict = self.dataframe[item]
+        row_dict: dict = self._resolve_example_multimodal_paths(self.dataframe[item])
         messages = self._build_messages(row_dict)
         
         teacher_response = None

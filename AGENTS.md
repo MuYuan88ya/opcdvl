@@ -2,139 +2,143 @@
 
 ## 项目定位
 
-`OPCDVL` 是一个建立在原版 `OPCD` 之上的最小多模态实验分支。
+`OPCDVL` 是基于 `./opcd` 的最小多模态实验分支。
 
-- 原版基线在 `./opcd`
+- `./opcd` 是原版基线，只读参考
 - 当前根目录是实验分支
-- 任何后续会话都应优先把 `./opcd` 当成只读参考基线
+- 目标是验证原有 `OPCD` consolidate 主线能否直接承载多模态特权训练
 
-这个仓库的目标不是重构训练框架，而是验证：
+这个仓库的默认工作方式不是“新写一套 trainer”，而是“在已有主线里补齐多模态实验需要的最小差异”。
 
-1. 原本的 `OPCD` consolidate 主线是否可以直接承载多模态实验
-2. 特权信息是否可以从纯文本 system prompt 推广到视觉 crop
-3. 在不改变核心训练语义的前提下，是否能用最小差异接入多模态数据
+## 默认实验设定
 
-## 核心实验思想
+默认 privileged mode 是 `crop`。
 
-默认实验模式是 `crop`。
-
-直观上：
+实验语义固定为：
 
 - student 看原图
 - privileged 分支看 crop 图
-- 两个分支共享同一条 student 采样出来的 response
-- privileged 分支只用于打分 / 对齐，不单独 rollout
+- 两个分支共享同一条 student rollout 出来的 response
+- privileged 分支只打分，不单独 rollout
+- actor 目标仍然是 reverse KL
 
-兼容模式是 `system_prompt`。
+兼容模式是 `system_prompt`：
 
-直观上：
-
-- student 路径保持原样
-- privileged 分支只是在 `raw_prompt` 前面插入 system message
+- student 路径不变
+- privileged 分支只在 `raw_prompt` 前插 system message
 - 图像保持不变
 
-这两个模式共用同一条主线，训练目标不变：
+## 数据准备原则
 
-- same-response reuse 是硬约束
-- no privileged rollout 是硬约束
-- reverse KL 是 actor 目标，不改成 PPO reward 优化
+数据准备和训练过程必须解耦。
 
-## 当前最重要的代码路径
+当前推荐直接使用：
 
-### 1. 数据侧
+- `../opcdimage/data/muyuho/opcdmini`
 
-- `./verl/verl/utils/dataset/rl_dataset.py`
+训练脚本只消费 prepared dataset root，不负责生成 parquet。推荐数据结构：
 
-这里负责两件事：
+```text
+dataset_root/
+  prepared/
+    train.parquet
+    val.parquet
+  images/
+    original_images/
+    crop/
+```
 
-- 让 `raw_prompt` 中保留真实多模态 payload，而不是只保留 `<image>` 占位
-- 让 `re_tokenize(...)` 在 `processor` 存在时重建：
-  - `input_ids`
-  - `attention_mask`
-  - `position_ids`
-  - `raw_prompt_ids`
-  - `multi_modal_inputs`
+如果数据目录里只有：
 
-### 2. 特权分支重建
+- `prepared/train.parquet`
+- `prepared/val.parquet`
+- `original_images.tar.gz`
+- `crop_images.tar.gz`
 
-- `./verl/verl/trainer/ppo/ray_trainer.py`
-- `./verl/verl/utils/opcdvl_multimodal.py`
+那么先执行：
 
-这里负责：
+- `python ./tools/opcdvl_dataset_tools.py materialize --data-dir ../opcdimage/data/muyuho/opcdmini`
 
-- 从 `raw_prompt` 重建 privileged prompt
-- `crop` 模式下只替换图像 payload
-- `system_prompt` 模式下只插入 system message
-- 保证 privileged 分支和 student 分支共用同一条 response
+默认字段契约：
 
-### 3. Reward / Validation
+- `problem`
+- `original_images`
+- `crop_images`
+- `reward_model.ground_truth`
+- 可选 `extra_info`
 
-- `./verl/verl/trainer/ppo/reward.py`
-- `./verl/verl/trainer/ppo/ray_trainer.py`
+重要约定：
 
-这里负责：
+- parquet 里图像路径优先保持相对路径
+- 当前 `RLHFDataset` 会按 dataset root 自动解析这些相对路径
+- 训练前优先用 `./tools/opcdvl_dataset_tools.py validate` 校验数据，而不是把检查塞进 trainer 逻辑
+- 图像归档解压也属于独立的数据准备步骤，不要塞进训练主线
 
-- 多模态模式默认从 `reward_model.ground_truth` 做 VQA 风格打分
-- validation 不再强绑定 `medmcqa` / `safety` 文本解析逻辑
+## 核心方法流程
 
-### 4. 配置与入口
+当前主线的核心流程可以按下面理解：
 
-- `./verl/verl/trainer/config/ppo_trainer.yaml`
+1. `RLHFDataset` 从 prepared parquet 读取样本，并把相对图像路径解析到 dataset root
+2. `RLHFDataset.__getitem__` 构建带真实图像 payload 的 `raw_prompt`
+3. student 分支在原图条件下 rollout
+4. consolidate 阶段从 `raw_prompt` 重建 privileged prompt
+5. `crop` 模式只替换图像 payload
+6. `system_prompt` 模式只插入 system message
+7. privileged 分支对同一条 response 重新 tokenization 并打分
+8. actor 继续使用 reverse KL 做更新
+
+判断一个改动是否合理时，先检查它会不会破坏上面这 8 步中的任何一步。
+
+## 最重要的代码位置
+
 - `./scripts/mm_consolidate.sh`
+  当前推荐训练入口。负责发现 prepared dataset、调用数据校验、再启动 `main_ppo`。
+- `./tools/opcdvl_dataset_tools.py`
+  数据校验工具。这里应该放数据入口检查，而不是把数据准备耦合进 trainer。
+- `./verl/verl/utils/dataset/rl_dataset.py`
+  多模态数据读取主入口。这里负责相对图像路径解析、`raw_prompt` 构建、`re_tokenize(...)` 的多模态重建。
+- `./verl/verl/utils/opcdvl_multimodal.py`
+  crop prompt rebuild、system prompt rebuild、默认 VQA reward helper。
+- `./verl/verl/trainer/ppo/ray_trainer.py`
+  consolidate 主流程。这里做 privileged branch prompt rebuild 和 same-response reuse。
+- `./verl/verl/trainer/ppo/reward.py`
+  多模态模式下默认 reward 的装配入口。
+- `./verl/verl/trainer/config/ppo_trainer.yaml`
+  多模态实验相关配置开关。
 
-新增的关键配置是：
+## 推荐阅读顺序
 
-- `trainer.multimodal_enabled`
-- `trainer.privileged_mode`
-- `trainer.crop_image_key`
-- `trainer.use_multimodal_reward`
-
-## 推荐的阅读顺序
-
-如果后续会话要继续改这个项目，推荐按这个顺序读：
+后续会话如果要继续改这个项目，建议按这个顺序看：
 
 1. `./README.md`
 2. `./scripts/mm_consolidate.sh`
-3. `./verl/verl/utils/opcdvl_multimodal.py`
-4. `./verl/verl/utils/dataset/rl_dataset.py`
-5. `./verl/verl/trainer/ppo/ray_trainer.py`
-6. `./verl/verl/trainer/ppo/reward.py`
+3. `./tools/opcdvl_dataset_tools.py`
+4. `./verl/verl/utils/opcdvl_multimodal.py`
+5. `./verl/verl/utils/dataset/rl_dataset.py`
+6. `./verl/verl/trainer/ppo/ray_trainer.py`
 7. `./opcd/README.md`
 
-## 约束
+## 修改约束
 
 后续改动必须遵守这些约束：
 
-- 先和 `./opcd` 对比，再修改当前根目录代码
-- 优先做“适配框架”的局部改动，不做“修改框架”的大范围重构
-- 优先改 helper、config、脚本、数据重建逻辑
-- 如果必须改 trainer 主线，只做最小、语义保持的补丁
-- 不要改 `./opcd` 子模块内容
-- 文档、说明、脚本示例统一使用相对路径，不使用绝对路径
-- 不要再添加分析型 markdown、临时脚本、临时数据、测试缓存到仓库
-- 新功能如果不是当前实验主线的一部分，先不要引入
-
-## 当前保留的实验边界
-
-当前仓库只覆盖：
-
-- on-policy consolidate
-- 单路多模态 + crop 特权
-- `system_prompt` 兼容模式
-
-当前没有承诺完整覆盖：
-
-- off-policy parity
-- textgame 多模态化
-- 新的平行 trainer 体系
+- 先和 `./opcd` 对比，再决定是否需要保留差异
+- 修改代码时要优先“适配框架”，不要“修改框架”
+- 优先在脚本、helper、配置、数据入口、数据重建逻辑里解决问题
+- 如果必须改 trainer 主线，只允许做最小、语义保持的补丁
+- same-response reuse 是硬约束，不能破坏
+- reverse KL 是硬约束，不能改成另一套 actor 目标
+- 不修改 `./opcd` 子模块内容
+- 文档和说明统一使用相对路径
+- 不把临时数据、临时分析 markdown、测试缓存重新带回仓库
 
 ## 常见判断标准
 
-如果你在后续会话里不确定一个改动该不该做，可以用这几个问题判断：
+如果不确定一个改动该不该做，先问这几个问题：
 
-1. 这个改动是不是为了让多模态实验接入原有 `OPCD` 主线？
-2. 能不能先在 `./verl/verl/utils/opcdvl_multimodal.py` 或脚本层解决？
-3. 会不会破坏 same-response reuse、reverse KL、或 consolidate 主线语义？
+1. 这个改动是不是为了让 prepared 多模态数据更稳定地接入现有主线？
+2. 能不能先在 `./scripts/mm_consolidate.sh`、`./tools/opcdvl_dataset_tools.py` 或 `./verl/verl/utils/opcdvl_multimodal.py` 解决？
+3. 会不会影响 same-response reuse、reverse KL 或 consolidate 主语义？
 4. 相对 `./opcd`，这是不是必要差异？
 
-只要这四个问题里有两个以上答不上来，就先不要扩改框架。
+如果这几个问题里有两个以上答不上来，就先不要扩改框架。

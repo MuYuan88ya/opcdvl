@@ -1,126 +1,224 @@
 # OPCDVL
 
-`OPCDVL` 是基于原版 `OPCD` 做的最小多模态实验分支，目标不是重写训练框架，而是在原有 `consolidate` 主线里补齐视觉数据接入、特权分支重建、以及多模态 reward/validation 的闭环。
+`OPCDVL` 是在原版 `OPCD` 主线上做的最小多模态实验分支。目标不是重写 trainer，而是直接在已经改过的 `consolidate` 主流程里补齐三件事：
 
-原版代码作为子模块保存在 `./opcd`。如果你想看原始说明、原始脚本或和上游逐文件对照，请直接参考：
+- 多模态数据接入
+- privileged prompt 重建
+- 多模态 reward / validation 闭环
 
-- [原版 README](./opcd/README.md)
-- 原版子模块目录：`./opcd`
+原版 `OPCD` 作为子模块保存在 `./opcd`。如果你想查看原始说明或逐文件对照，请直接参考：
 
-## 当前实验目标
+- 原版代码：`./opcd`
+- 原版说明：`./opcd/README.md`
 
-当前仓库聚焦一个实验方向：
+## 当前实验语义
 
-- 默认实验模式是 `crop`
-- 保留 `system_prompt` 兼容模式
-- 不新增平行 trainer
-- 直接复用原本已经改过的 `OPCD` consolidate 主流程
-- 只在必要位置补多模态支持
+默认模式是 `crop`：
 
-训练语义保持不变：
+- student 在原图上 rollout
+- privileged 分支把同一条 prompt 里的图像 payload 换成 crop 图
+- privileged 分支只对同一条 sampled response 打分
+- actor 目标仍然是 reverse KL
 
-- student 分支负责 rollout
-- privileged 分支只对同一条 response 打分
-- 不做 privileged-side rollout
-- actor 仍然走 reverse KL
+兼容模式是 `system_prompt`：
 
-## 仓库关系
+- student 路径保持不变
+- privileged 分支只在 `raw_prompt` 前面插入 system message
+- 图像保持不变
 
-- `./opcd`：原版 `OPCD`，作为只读参考基线
-- 当前根目录：当前实验分支，保留可运行代码
+这两个模式共用同一条训练主线，不新增平行 trainer。
 
-建议把当前仓库理解为：
+## 仓库结构
 
-1. `./opcd` 提供原版参照
-2. 当前根目录只保留必要的实验改动
-3. 后续所有修改都应先和 `./opcd` 对比，再决定是否真的需要动主线
-
-## 关键代码差异
-
-当前相对原版真正需要关注的文件主要只有这些：
-
+- `./opcd`
+  原版 `OPCD` 子模块，只读参考基线。
 - `./verl/verl/utils/dataset/rl_dataset.py`
+  当前主流程的数据集实现。这里负责保留多模态 `raw_prompt`，并在 `re_tokenize(...)` 时重建 `multi_modal_inputs`。
 - `./verl/verl/trainer/ppo/ray_trainer.py`
-- `./verl/verl/trainer/ppo/reward.py`
-- `./verl/verl/trainer/config/ppo_trainer.yaml`
+  consolidate 主线。这里负责在 privileged 分支重建 crop / system prompt。
 - `./verl/verl/utils/opcdvl_multimodal.py`
+  crop prompt rebuild、system prompt rebuild、默认 VQA reward parser。
+- `./tools/opcdvl_dataset_tools.py`
+  数据校验工具。训练前单独跑，和训练过程解耦。
 - `./scripts/mm_consolidate.sh`
+  当前推荐的多模态训练入口。
 - `./AGENTS.md`
-- `./README.md`
+  给后续会话看的项目约定、核心流程和代码地图。
 
-其中职责如下：
+## 数据准备
 
-- `./verl/verl/utils/dataset/rl_dataset.py`
-  - 让 `raw_prompt` 保留真实图像 payload
-  - 让 `re_tokenize(...)` 在有 `processor` 时重新生成 `multi_modal_inputs`
-- `./verl/verl/trainer/ppo/ray_trainer.py`
-  - 在 consolidate 主线里重建 privileged prompt
-  - 支持 `crop` 与 `system_prompt` 两种特权模式
-  - 复用同一条 sampled response
-- `./verl/verl/trainer/ppo/reward.py`
-  - 多模态模式下默认走 VQA 风格 reward
-- `./verl/verl/trainer/config/ppo_trainer.yaml`
-  - 增加多模态实验开关
-- `./verl/verl/utils/opcdvl_multimodal.py`
-  - 收纳 crop / system prompt 重建与默认答案解析 helper
-- `./scripts/mm_consolidate.sh`
-  - 当前多模态实验入口脚本
+数据准备和训练是解耦的。
 
-## 当前支持的数据契约
+训练脚本不会负责生成 parquet，也不会隐式改写数据。它只消费已经准备好的 dataset root。当前推荐直接复用 sibling 仓库里的现成数据：
+
+- `../opcdimage/data/muyuho/opcdmini`
+
+这个目录的最小结构应该是：
+
+```text
+dataset_root/
+  prepared/
+    train.parquet
+    val.parquet
+  images/
+    original_images/
+    crop/
+```
+
+如果你拿到的是 `opcdimage` 当前的发布目录，那么它通常还带着两个图像归档：
+
+- `original_images.tar.gz`
+- `crop_images.tar.gz`
+
+这时先单独 materialize 图像，再训练：
+
+```bash
+python ./tools/opcdvl_dataset_tools.py materialize \
+  --data-dir ../opcdimage/data/muyuho/opcdmini
+```
+
+`train.parquet` / `val.parquet` 当前推荐字段如下。
 
 默认 `crop` 契约：
 
-- `prompt` 中包含 `<image>`
-- student 图像字段来自 `data.image_key`，默认可设为 `original_images`
-- privileged 图像字段来自 `trainer.crop_image_key`，默认是 `crop_images`
-- `reward_model.ground_truth` 存在
+- `problem`
+  包含 `<image>` 占位符的 prompt。
+- `original_images`
+  student 路径看到的图像列表。
+- `crop_images`
+  privileged 路径替换进去的 crop 图像列表。
+- `reward_model.ground_truth`
+  默认 reward 使用的标准答案。
+- `extra_info`
+  可选附加信息。
 
 兼容 `system_prompt` 的单路多模态契约：
 
-- `prompt` 中包含 `<image>`
-- 只提供一个图像字段，例如 `images`
-- `reward_model.ground_truth` 存在
+- `problem`
+- `original_images`，或者你通过 `--image_key` 指定的其他图像字段
+- `reward_model.ground_truth`
 
-## 快速使用
+注意：
 
-先初始化原版子模块：
+- parquet 里的图像路径推荐保持相对路径，例如 `images/original_images/...`
+- `RLHFDataset` 现在会自动按 parquet 所在 dataset root 解析这些相对路径
+- 这意味着当前仓库可以直接读取 `../opcdimage/data/.../prepared/*.parquet`，不需要先把图像路径改成绝对路径
+
+## 数据校验
+
+训练前建议先单独校验 prepared dataset：
 
 ```bash
-git submodule update --init --recursive
+python ./tools/opcdvl_dataset_tools.py validate \
+  --data-dir ../opcdimage/data/muyuho/opcdmini \
+  --prompt-key problem \
+  --image-key original_images \
+  --crop-image-key crop_images \
+  --privileged-mode crop
 ```
 
-多模态 consolidate 入口：
+这个校验会检查：
+
+- 必需列是否存在
+- prompt 是否包含 `<image>`
+- student / crop 图像路径是否能相对 dataset root 正确解析
+- `reward_model.ground_truth` 是否存在
+- train / val 是否在 student 图像上发生泄漏
+
+## 训练
+
+推荐直接从仓库根目录运行：
 
 ```bash
 bash ./scripts/mm_consolidate.sh \
   --model Qwen/Qwen2.5-VL-3B-Instruct \
-  --exp_name opcdvl-crop-exp \
-  --train_files ./data/train.parquet \
-  --val_files ./data/val.parquet \
-  --prompt_key prompt \
-  --image_key original_images \
-  --crop_image_key crop_images \
-  --privileged_mode crop
+  --exp_name opcdvl-crop \
+  --data_dir ../opcdimage/data/muyuho/opcdmini
 ```
 
-如果要跑 `system_prompt` 兼容模式：
+这个脚本会做三件事：
+
+1. 从 `data_dir/prepared/train.parquet` 和 `data_dir/prepared/val.parquet` 发现数据
+2. 在训练前调用 `./tools/opcdvl_dataset_tools.py validate`
+3. 启动 `python -m verl.trainer.main_ppo`
+
+它不会自动解压 `tar.gz` 图像归档。图像 materialize 仍然是单独的数据准备步骤。
+
+如果你已经有明确的 parquet 文件，也可以绕过 `data_dir`，直接传：
 
 ```bash
 bash ./scripts/mm_consolidate.sh \
   --model Qwen/Qwen2.5-VL-3B-Instruct \
-  --exp_name opcdvl-sys-exp \
-  --train_files ./data/train.parquet \
-  --val_files ./data/val.parquet \
-  --prompt_key prompt \
-  --image_key images \
+  --exp_name opcdvl-crop \
+  --train_files ../opcdimage/data/muyuho/opcdmini/prepared/train.parquet \
+  --val_files ../opcdimage/data/muyuho/opcdmini/prepared/val.parquet
+```
+
+跑 `system_prompt` 兼容模式：
+
+```bash
+bash ./scripts/mm_consolidate.sh \
+  --model Qwen/Qwen2.5-VL-3B-Instruct \
+  --exp_name opcdvl-system \
+  --data_dir ../opcdimage/data/muyuho/opcdmini \
   --privileged_mode system_prompt \
-  --exp_path ./system_prompts/medmcqa.txt
+  --image_key original_images \
+  --exp_path ./system_prompts/teacher.txt
 ```
 
-## 设计原则
+最常用参数：
 
-- 先适配实验，再动框架
-- 优先在 helper、config、脚本、局部 trainer hook 上改
-- 如果必须改主线，只做语义保持的最小补丁
-- 文档和说明统一使用相对路径
-- 对照原版时，以 `./opcd` 为准
+- `--data_dir`
+  dataset root。脚本默认优先寻找 `../opcdimage/data/muyuho/opcdmini`。
+- `--prompt_key`
+  默认为 `problem`。
+- `--image_key`
+  默认为 `original_images`。
+- `--crop_image_key`
+  默认为 `crop_images`。
+- `--privileged_mode`
+  `crop` 或 `system_prompt`。
+- `--exp_path`
+  仅 `system_prompt` 模式需要。
+- `--skip_validate_dataset`
+  跳过训练前数据校验。
+
+## 代码上的关键差异
+
+相对 `./opcd`，当前实验真正保留的主差异主要集中在这些文件：
+
+- `./verl/verl/utils/dataset/rl_dataset.py`
+- `./verl/verl/trainer/ppo/ray_trainer.py`
+- `./verl/verl/trainer/ppo/reward.py`
+- `./verl/verl/trainer/config/ppo_trainer.yaml`
+- `./verl/verl/utils/opcdvl_multimodal.py`
+- `./scripts/mm_consolidate.sh`
+- `./tools/opcdvl_dataset_tools.py`
+
+它们分别负责：
+
+- 数据集读取相对图像路径，并在 `re_tokenize(...)` 时保留多模态信息
+- consolidate 主线里重建 privileged prompt
+- 默认多模态 reward
+- 多模态实验相关开关
+- crop / system prompt helper
+- 数据入口和训练启动
+- 数据校验
+
+## 设计约束
+
+当前仓库默认遵守这些约束：
+
+- 优先适配框架，不重构框架
+- 优先在脚本、helper、配置和数据重建逻辑里解决问题
+- 只有必要时才改 trainer 主线，而且要保持 consolidate 语义不变
+- 不修改 `./opcd` 子模块
+- 文档示例统一使用相对路径
+
+如果你要继续扩这个实验，建议先读：
+
+1. `./AGENTS.md`
+2. `./scripts/mm_consolidate.sh`
+3. `./tools/opcdvl_dataset_tools.py`
+4. `./verl/verl/utils/dataset/rl_dataset.py`
+5. `./verl/verl/trainer/ppo/ray_trainer.py`
