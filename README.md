@@ -28,6 +28,21 @@
 
 这两个模式共用同一条训练主线，不新增平行 trainer。
 
+## 科研命题
+
+这个分支当前想验证的不是“crop 图单独回答得更好”这么简单，而是下面这个更具体的科研命题：
+
+- 在高分辨率多模态场景里，MLLM 可能会被大量图像 token 里的无关噪音干扰
+- 原图里明明包含答案线索，但模型仍然回答错误
+- 如果给同一道题对应的目标区域 crop，模型在 privileged 视角下可以回答正确
+- 那么可以把这个 crop 视为视觉版的 privileged information，对应到原始 `OPCD` 里需要蒸馏的 `system prompt`
+- 我们希望沿用 `OPCD` 的 consolidate / self-distillation 主线，让 student 继续在原图上 rollout，同时让 privileged 分支只在同一条 sampled response 上使用 crop 信息打分，从而推动模型学到更好的隐式注意力对齐
+
+换句话说，这个仓库的核心问题不是做一个“crop teacher 单独推理”的新系统，而是检验：
+
+- **`OPCD` 这条 privileged-learning 主线，能否被正确迁移到多模态 crop 特权信息场景**
+- **这种迁移是否足以支持第一轮实验**
+
 ## 仓库结构
 
 - `./opcd`
